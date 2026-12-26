@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import base64
 import json
 import math
+import struct
+import zlib
 from types import MappingProxyType
 from typing import Final
 
@@ -285,6 +288,43 @@ def rust_counter(monkeypatch: pytest.MonkeyPatch):
     rust_token_counter.TOKEN_COUNTER.reset()
     rust_token_counter._counter.cache_clear()
     configuration.reset_rust_configuration()
+
+
+@pytest.mark.asyncio
+async def test_responses_reserves_pixels_not_encoded_tool_output(rust_counter: None) -> None:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    def image(level: int) -> dict[str, str]:
+        header: Final = struct.pack(">2I5B", 320, 640, 8, 0, 0, 0, 0)
+        pixels: Final = zlib.compress(bytes(321 * 640), level)
+        png: Final = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", pixels) + chunk(b"IEND", b"")
+        return {"type": "input_image", "image_url": "data:image/png;base64," + base64.b64encode(png).decode()}
+
+    litellm.rust(True)
+    factory: Final = _RecordingFactory()
+    rust_token_counter.TOKEN_COUNTER.override(factory)
+    model: Final = "gpt-5.6-terra"
+
+    async def count(*parts: dict[str, str]) -> int:
+        item: Final = {"type": "function_call_output", "call_id": "call_1", "output": list(parts)}
+        body: Final = {"model": model, "input": [item]}
+        raw: Final = json.dumps(body).encode()
+        counts: Final = await count_request_input_tokens(
+            request_body=body, route="/v1/responses", llm_router=None, raw_body=raw
+        )
+        assert json.dumps(body).encode() == raw
+        return counts[model]
+
+    compressed: Final = image(9)
+    tokens: Final = await count(compressed)
+    assert 240 <= tokens < 300
+    assert await count(image(0)) == tokens
+    assert await count(compressed, image(0)) >= tokens + 240
+    assert await count(compressed, {"type": "input_text", "text": "hello " * 100}) >= tokens + 99
+    assert factory.calls == []
+    invalid: Final = {"type": "input_image", "image_url": "data:image/png;base64,ZmFrZQ=="}
+    assert await count(invalid) in RUST_INPUT_TOKENS_BY_TOKENIZER.values()
 
 
 @pytest.mark.asyncio

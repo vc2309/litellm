@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import math
+import struct
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -14,6 +17,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
 from litellm.litellm_core_utils.llm_cost_calc.tiered_pricing import select_tier_for_input, tier_rate
+from litellm.litellm_core_utils.token_counter import get_image_dimensions, get_image_type
 from litellm.proxy._types import (
     Litellm_EntityType,
     LiteLLM_TeamMembership,
@@ -1083,13 +1087,14 @@ def estimate_request_max_cost(
     llm_router: Router | None,
     input_token_counts: Mapping[str, int] | None = None,
 ) -> float | None:
+    counts: Final = input_token_counts or _responses_image_counts(request_body, route, llm_router)
     estimates = [
         _estimate_request_max_cost_for_model(
             request_body=request_body,
             route=route,
             model=model_name,
             llm_router=llm_router,
-            input_tokens=(input_token_counts or {}).get(model_name),
+            input_tokens=counts.get(model_name),
         )
         for model_name in _get_request_models(request_body=request_body, route=route, llm_router=llm_router)
     ]
@@ -1112,13 +1117,14 @@ def estimate_request_input_cost(
     cancelled in-flight request has already incurred. A cancelled reservation is
     reconciled to this instead of being refunded to zero.
     """
+    counts: Final = input_token_counts or _responses_image_counts(request_body, route, llm_router)
     estimates = [
         _estimate_request_input_cost_for_model(
             request_body=request_body,
             route=route,
             model=model_name,
             llm_router=llm_router,
-            input_tokens=(input_token_counts or {}).get(model_name),
+            input_tokens=counts.get(model_name),
         )
         for model_name in _get_request_models(request_body=request_body, route=route, llm_router=llm_router)
     ]
@@ -1382,6 +1388,64 @@ def _get_request_models(
 TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS: Final = 30_000
 
 
+def _terra_image_part(part: object) -> tuple[object, int]:
+    if not isinstance(part, dict) or part.get("type") != "input_image":
+        return part, 0
+    url: Final = part.get("image_url")
+    if not isinstance(url, str) or not url.startswith("data:image/"):
+        return part, 0
+    try:
+        start: Final = url.index(",", 0, 64) + 1
+        # The first 40 base64 characters cover the dimension fields except in JPEG.
+        header: Final = base64.b64decode(url[start : start + 40], validate=True)
+        kind: Final = get_image_type(header)
+        if kind not in ("png", "jpeg", "gif", "webp") or url[:start] != f"data:image/{kind};base64,":
+            return part, 0
+        if kind == "webp" and header[12:16] not in (b"VP8 ", b"VP8L", b"VP8X"):
+            return part, 0
+        width, height = get_image_dimensions(url if kind == "jpeg" else url[: start + 40])
+    except (ValueError, TypeError, IndexError, struct.error):
+        return part, 0
+    if width <= 0 or height <= 0:
+        return part, 0
+    # Reserve the unscaled 32px patch grid, bounded by the requested detail level.
+    patches: Final = math.ceil(width / 32) * math.ceil(height / 32)
+    limit: Final = {"low": 256, "high": 2500}.get(str(part.get("detail")), 30000)
+    return {**part, "image_url": ""}, math.ceil(min(patches, limit) * 1.2)
+
+
+def _terra_input_item(item: object) -> tuple[object, int]:
+    if not isinstance(item, dict):
+        return item, 0
+    field: Final = "output" if item.get("type") == "function_call_output" else "content"
+    parts: Final = item.get(field)
+    if not isinstance(parts, list):
+        return item, 0
+    counted: Final = tuple(_terra_image_part(part) for part in parts)
+    return {**item, field: [part for part, _ in counted]}, sum(tokens for _, tokens in counted)
+
+
+def _responses_image_counts(
+    body: Mapping[str, object], route: str, router: Router | None
+) -> Mapping[str, int]:
+    items: Final = body.get("input")
+    if litellm.disable_token_counter or not route.endswith("/responses") or not isinstance(items, list):
+        return {}
+    models: Final = _get_request_models(request_body=dict(body), route=route, llm_router=router)
+    for model in models:
+        deployments: Final = router.get_model_list(model_name=model) if router else None
+        names: Final = [_get_value(_get_value(d, "litellm_params"), "model") for d in deployments or ()]
+        if not all(str(n).removeprefix("openai/") in ("gpt-5.6-terra", "gpt-6.1-terra") for n in names or [model]):
+            return {}
+    counted: Final = tuple(_terra_input_item(item) for item in items)
+    images: Final = sum(tokens for _, tokens in counted)
+    if not images:
+        return {}
+    extras: Final = [body.get(k) for k in ("instructions", "tools", "tool_choice", "text")]
+    text: Final = [item for item, _ in counted] + extras
+    return MappingProxyType({model: images + _count_text_tokens(model, text) for model in models})
+
+
 async def count_request_input_tokens(
     request_body: dict,
     route: str,
@@ -1402,6 +1466,9 @@ async def count_request_input_tokens(
     models: Final = _get_request_models(request_body=request_body, route=route, llm_router=llm_router)
     if not models:
         return MappingProxyType({})
+    if route.endswith("/responses") and isinstance(request_body.get("input"), list):
+        if counts := await asyncio.to_thread(_responses_image_counts, request_body, route, llm_router):
+            return counts
     tokenizers: Final[Mapping[str, RustTokenizer | None]] = MappingProxyType(
         {model: rust_tokenizer(model) for model in models}
     )
